@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -1834,10 +1835,109 @@ func nullInt(v int) any {
 	}
 	return v
 }
-
+func (ms *MessageStore) HistoryByConversationBetween(ctx context.Context, conversationID int64, from, to time.Time, limit int) ([]StoredMessage, error) {
+    if limit <= 0 { limit = 500 }
+    if limit > 2000 { limit = 2000 }
+    rows, err := ms.db.Query(ctx,
+        `SELECT conversation_id, business_connection_id, chat_id,
+            COALESCE((SELECT chat_title FROM conversations WHERE id = messages.conversation_id), ''),
+            message_id, from_user_id, from_username, from_name, is_owner, text, caption,
+            media_type, media_file_id, media_filename, media_mime,
+            NULL::bytea AS media_bytes, reply_to_message_id, backed_up, is_deleted,
+            message_date, first_seen_at, updated_at, edited_at, deleted_at
+        FROM messages
+        WHERE conversation_id = $1 AND message_date >= $2 AND message_date <= $3
+        ORDER BY message_date ASC, id ASC
+        LIMIT $4`,
+        conversationID, from, to, limit)
+    if err != nil { return nil, err }
+    defer rows.Close()
+    var out []StoredMessage
+    for rows.Next() {
+        msg, err := scanStoredMessage(rows)
+        if err != nil { return nil, err }
+        out = append(out, msg)
+    }
+    return out, rows.Err()
+}
 func nullBytes(v []byte) any {
 	if len(v) == 0 {
 		return nil
 	}
 	return v
+}
+func (ms *MessageStore) StartTrial(ctx context.Context, userID int64) error {
+	_, err := ms.db.Exec(ctx, `INSERT INTO subscriptions (user_id, expires_at, is_trial) VALUES ($1, NOW() + INTERVAL '7 days', TRUE) ON CONFLICT DO NOTHING`, userID)
+	return err
+}
+
+func (ms *MessageStore) CreateReferral(ctx context.Context, userID int64) (string, error) {
+	code := fmt.Sprintf("ref_%d_%s", userID, randomString(6))
+	_, err := ms.db.Exec(ctx, `INSERT INTO referrals (user_id, ref_code) VALUES ($1, $2) ON CONFLICT DO NOTHING`, userID, code)
+	return code, err
+}
+
+func (ms *MessageStore) GetReferralCode(ctx context.Context, userID int64) (string, error) {
+	var code string
+	err := ms.db.QueryRow(ctx, `SELECT ref_code FROM referrals WHERE user_id = $1`, userID).Scan(&code)
+	return code, err
+}
+
+func (ms *MessageStore) ProcessReferral(ctx context.Context, newUserID int64, refCode string) (int64, error) {
+	var inviterID int64
+	err := ms.db.QueryRow(ctx, `SELECT user_id FROM referrals WHERE ref_code = $1`, refCode).Scan(&inviterID)
+	if err != nil { return 0, err }
+	ms.db.Exec(ctx, `UPDATE referrals SET invited_by = $1 WHERE user_id = $2 AND invited_by IS NULL`, inviterID, newUserID)
+	ms.db.Exec(ctx, `UPDATE subscriptions SET expires_at = expires_at + INTERVAL '3 days' WHERE user_id = $1`, inviterID)
+	return inviterID, nil
+}
+
+func (ms *MessageStore) CheckSubscription(ctx context.Context, userID int64) (bool, error) {
+	var expiresAt time.Time
+	err := ms.db.QueryRow(ctx, `SELECT expires_at FROM subscriptions WHERE user_id = $1`, userID).Scan(&expiresAt)
+	if err != nil { return false, nil }
+	return time.Now().Before(expiresAt), nil
+}
+
+func (ms *MessageStore) GetReferralStats(ctx context.Context, userID int64) (int, error) {
+	var count int
+	err := ms.db.QueryRow(ctx, `SELECT COUNT(*) FROM referrals WHERE invited_by = $1`, userID).Scan(&count)
+	return count, err
+}
+
+func (ms *MessageStore) ListActiveUsers(ctx context.Context, limit int) ([]BotUserSummary, error) {
+	rows, err := ms.db.Query(ctx, `SELECT business_connection_id FROM business_accounts WHERE is_enabled = TRUE LIMIT $1`, limit)
+	if err != nil { return nil, err }
+	defer rows.Close()
+	var out []BotUserSummary
+	for rows.Next() {
+		var bcID string
+		if err := rows.Scan(&bcID); err != nil { continue }
+		user, found, _ := ms.BotUserByBusinessConnection(ctx, bcID)
+		if found { out = append(out, user) }
+	}
+	return out, rows.Err()
+}
+
+func (ms *MessageStore) SearchMessages(ctx context.Context, query string, limit int) ([]StoredMessage, error) {
+	if limit <= 0 { limit = 50 }
+	if limit > 200 { limit = 200 }
+	searchPattern := "%" + strings.ToLower(query) + "%"
+	rows, err := ms.db.Query(ctx, `SELECT m.conversation_id, m.business_connection_id, m.chat_id, COALESCE(c.chat_title, ''), m.message_id, m.from_user_id, m.from_username, m.from_name, m.is_owner, m.text, m.caption, m.media_type, m.media_file_id, m.media_filename, m.media_mime, NULL::bytea AS media_bytes, m.reply_to_message_id, m.backed_up, m.is_deleted, m.message_date, m.first_seen_at, m.updated_at, m.edited_at, m.deleted_at FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE LOWER(c.chat_title) LIKE $1 OR LOWER(COALESCE(m.from_name, '')) LIKE $1 OR LOWER(COALESCE(m.from_username, '')) LIKE $1 OR LOWER(m.text) LIKE $1 ORDER BY m.message_date DESC, m.id DESC LIMIT $2`, searchPattern, limit)
+	if err != nil { return nil, err }
+	defer rows.Close()
+	out := make([]StoredMessage, 0, limit)
+	for rows.Next() {
+		msg, err := scanStoredMessage(rows)
+		if err != nil { return nil, err }
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+func randomString(n int) string {
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	b := make([]byte, n)
+	for i := range b { b[i] = letters[rand.Intn(len(letters))] }
+	return string(b)
 }
